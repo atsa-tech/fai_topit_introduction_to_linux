@@ -214,14 +214,237 @@ sudo ./script_passport_v4.sh
 
 Полученные отчёты содержат девять физических дисков, сведения о разделах GPT и DOS, смонтированных ext4 и трёх группах LVM. В журнале зафиксированы три запуска формата v4. Исходные результаты приложены без изменений.
 
-### Приложения
+### Скрипт script_passport_v4
 
-| Файл | Содержание |
-|---|---|
-| [script_passport_v4.sh](artifacts/script_passport_v4.sh) | Исходный код версии 4 |
-| [inventory_lvm.txt](artifacts/inventory_lvm.txt) | Первый отчёт с LVM |
-| [inventory_second.txt](artifacts/inventory_second.txt) | Повторный отчёт с LVM |
-| [report.log](artifacts/report.log) | Журнал запусков |
+``` bash
+#!/bin/bash
+
+export LC_ALL=C
+
+REPORT="${1:-PASSPORT/inventory.txt}"
+LOG="PASSPORT/log/report.log"
+TMP_DIR=""
+
+die() {
+    echo "$*" >&2
+    exit 1
+}
+
+cleanup() {
+    [[ -z "$TMP_DIR" ]] || rm -rf -- "$TMP_DIR"
+}
+
+usage() {
+    echo "Использование: $0 [имя_файла_отчёта]"
+}
+
+check_tool() {
+    command -v "$1" >/dev/null 2>&1 || {
+        echo "Не найдена команда: $1" >&2
+        return 1
+    }
+}
+
+check_privileges() {
+    if [[ "$EUID" -eq 0 ]]; then
+        SUDO=""
+    elif id -nG "$USER" | grep -qw sudo && command -v sudo >/dev/null 2>&1; then
+        sudo -v || exit 1
+        SUDO="sudo"
+    else
+        echo "Запустите от root или пользователя с sudo." >&2
+        exit 1
+    fi
+}
+
+run_root() {
+    if [[ "$EUID" -eq 0 ]]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+write_section() {
+    printf '\n========== %s ==========\n' "$1" >> "$REPORT"
+    cat "$2" >> "$REPORT"
+}
+
+log_run() {
+    echo "$(date '+%F %T') | format=v4 | report=$REPORT" >> "$LOG"
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+fi
+if [[ $# -gt 1 ]]; then
+    usage
+    exit 1
+fi
+
+check_privileges
+for tool in date hostname whoami uname grep awk sort ps getent id find lsblk blockdev blkid df findmnt; do
+    check_tool "$tool" || exit 1
+done
+
+mkdir -p "$(dirname "$REPORT")" PASSPORT/log || exit 1
+TMP_DIR=$(mktemp -d) || die "Не удалось создать временный каталог"
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+{
+    echo "=== SYSTEM ==="
+    uname -a
+    cat /etc/os-release 2>/dev/null
+    echo "=== CPU ==="
+    grep -m 1 -E 'model name|Hardware' /proc/cpuinfo 2>/dev/null
+    echo "=== MEMORY ==="
+    if command -v free >/dev/null 2>&1; then free -h; else echo "free не установлен"; fi
+    echo "=== MAINBOARD / BIOS ==="
+    if command -v dmidecode >/dev/null 2>&1; then
+        run_root dmidecode -t baseboard -t bios 2>/dev/null
+    else
+        echo "dmidecode не установлен"
+    fi
+    echo "=== PCI ==="
+    if command -v lspci >/dev/null 2>&1; then lspci -nn 2>/dev/null; else echo "lspci не установлен"; fi
+} > "$TMP_DIR/system"
+
+
+{
+    while IFS=: read -r name _ uid _ _ _ _; do
+        if [[ "$uid" -eq 0 || "$uid" -ge 1000 ]]; then
+            echo "Пользователь: $name | UID: $uid"
+            echo "Группы: $(id -nG "$name" 2>/dev/null)"
+            run_root chage -l "$name" 2>/dev/null | grep -E 'Last password change|Password expires' || true
+            if command -v lastlog >/dev/null 2>&1; then
+                run_root lastlog -u "$name" 2>/dev/null | tail -n 1
+            fi
+            echo
+        fi
+    done < <(getent passwd)
+} > "$TMP_DIR/users"
+
+{
+    if command -v sshd >/dev/null 2>&1; then
+        run_root sshd -T 2>/dev/null |
+            grep -E '^(port|permitrootlogin|passwordauthentication|pubkeyauthentication|maxauthtries|logingracetime) '
+    else
+        echo "sshd не найден"
+    fi
+} > "$TMP_DIR/ssh"
+
+ps -eo pid,ppid,user,%mem,comm --sort=-%mem | head -n 6 > "$TMP_DIR/top"
+
+{
+    echo "Пользователи с пустым полем пароля в /etc/shadow:"
+    run_root awk -F: '$2 == "" {print $1}' /etc/shadow
+    echo
+    echo "Учётные записи с UID 0, кроме root:"
+    getent passwd | awk -F: '$3 == 0 && $1 != "root" {print $1}'
+} > "$TMP_DIR/suspicious"
+
+{
+    for dir in /usr/bin /usr/sbin; do
+        echo "Каталог: $dir"
+        run_root find "$dir" -type f -perm -4000 -print 2>/dev/null
+    done
+} > "$TMP_DIR/suid"
+
+
+{
+    printf 'DEVICE | SIZE | SECTOR_BYTES | SECTORS_512 | MODEL\n'
+    while read -r dev size type model; do
+        [[ "$type" == disk ]] || continue
+        sector=$(run_root blockdev --getss "$dev" 2>/dev/null)
+        sectors=$(run_root blockdev --getsz "$dev" 2>/dev/null)
+        printf '%s | %s | %s | %s | %s\n' "$dev" "$size" "${sector:-—}" "${sectors:-—}" "${model:-—}"
+    done < <(lsblk -dnp -e7 -o NAME,SIZE,TYPE,MODEL)
+} > "$TMP_DIR/disks"
+
+{
+    echo 'DEVICE | PARENT | SIZE | PTTYPE | PARTUUID'
+    while read -r dev parent size type; do
+        case "$type" in
+            part)
+                pt=$(lsblk -dn -o PTTYPE "/dev/$parent" 2>/dev/null)
+                uuid=$(run_root blkid -s PARTUUID -o value "$dev" 2>/dev/null)
+                printf '%s | %s | %s | %s | %s\n' "$dev" "$parent" "$size" "${pt:-—}" "${uuid:-—}"
+                ;;
+            disk)
+                if ! lsblk -nr -o TYPE "$dev" | grep -qx part; then
+                    printf '%s | — | %s | — | —\n' "$dev" "$size"
+                fi
+                ;;
+        esac
+    done < <(lsblk -nrpo NAME,PKNAME,SIZE,TYPE -e7 | awk 'NF==3 {print $1,"—",$2,$3;next} {sub("^/dev/","",$2);print}')
+} > "$TMP_DIR/partitions"
+
+{
+    echo 'DEVICE | TYPE | UUID | LABEL | SIZE | USED | USE%'
+    while read -r dev kind; do
+        fs=$(run_root blkid -s TYPE -o value "$dev" 2>/dev/null)
+        case "$fs" in LVM2_member|linux_raid_member|crypto_LUKS) fs="";; esac
+        uuid=""; label=""; stats=""
+        if [[ -n "$fs" ]]; then
+            uuid=$(run_root blkid -s UUID -o value "$dev" 2>/dev/null)
+            label=$(run_root blkid -s LABEL -o value "$dev" 2>/dev/null)
+            target=$(findmnt -rn -S "$dev" -o TARGET | head -n 1)
+            if [[ -n "$target" ]]; then
+                stats=$(df -h --output=size,used,pcent "$target" 2>/dev/null | awk '$3 ~ /%$/ {print $1 " | " $2 " | " $3}')
+            fi
+        fi
+        printf '%s | %s | %s | %s | %s\n' "$dev" "${fs:-—}" "${uuid:-—}" "${label:-—}" "${stats:-— | — | —}"
+    done < <(lsblk -nrpo NAME,TYPE -e7 | sort -u)
+} > "$TMP_DIR/filesystems"
+
+{
+    findmnt -rn -o SOURCE,TARGET,FSTYPE,OPTIONS | awk '$1 ~ /^\/dev\//'
+    echo 'Записи fstab без монтирования:'
+    while read -r source target fstype rest; do
+        [[ -z "$source" || "$source" == \#* || "$fstype" == swap ]] && continue
+        if ! findmnt -rn --mountpoint "$target" --source "$source" >/dev/null 2>&1; then
+            printf '%s | %s | %s\n' "$source" "$target" "$fstype"
+        fi
+    done < /etc/fstab
+} > "$TMP_DIR/mounts"
+
+{
+    if command -v pvs >/dev/null && command -v vgs >/dev/null && command -v lvs >/dev/null &&
+       run_root pvs --noheadings -o pv_name > "$TMP_DIR/pvcheck" 2>/dev/null && grep -q '[^[:space:]]' "$TMP_DIR/pvcheck"; then
+        run_root pvs --separator ' | ' -o pv_name,vg_name,pv_size,pv_free
+        run_root vgs --separator ' | ' -o vg_name,pv_count,lv_count,vg_size,vg_free
+        run_root lvs -a --separator ' | ' -o lv_name,vg_name,lv_size,lv_attr,segtype,devices
+    else
+        echo 'LVM не используется'
+    fi
+} > "$TMP_DIR/lvm"
+
+{
+    echo "Паспорт компьютера"
+    echo "Дата: $(date)"
+    echo "Имя компьютера: $(hostname)"
+    echo "Пользователь: $(whoami)"
+} > "$REPORT"
+
+
+write_section "SYSTEM INFORMATION" "$TMP_DIR/system"
+write_section "ПОЛЬЗОВАТЕЛИ" "$TMP_DIR/users"
+write_section "ПАРАМЕТРЫ SSHD" "$TMP_DIR/ssh"
+write_section "ТОП-5 ПРОЦЕССОВ ПО ПАМЯТИ" "$TMP_DIR/top"
+write_section "ПОДОЗРИТЕЛЬНЫЕ УЧЁТНЫЕ ЗАПИСИ" "$TMP_DIR/suspicious"
+write_section "ФАЙЛЫ С SUID" "$TMP_DIR/suid"
+write_section "Диски" "$TMP_DIR/disks"
+write_section "Разделы" "$TMP_DIR/partitions"
+write_section "Файловые системы" "$TMP_DIR/filesystems"
+write_section "Точки монтирования" "$TMP_DIR/mounts"
+write_section "LVM" "$TMP_DIR/lvm"
+log_run
+echo "Готово. Отчёт: $REPORT"
+echo "Журнал: $LOG"
+```
 
 ## Ответы на вопросы
 
